@@ -1,0 +1,185 @@
+/// The rules of klokkekabal and the decks it is played with. Everything here is the plain,
+/// readable version. The fast ones in `cpu.blood` and `kernel.blood` must agree with it.
+///
+/// A table is a thousand decks: a table starts from the ordered deck, and each shuffle goes on
+/// with the deck before it. So a seed and a table number are enough to find any deck again.
+namespace blood_klokkekabal.rules
+
+pub const TABLE: u64 = 1000
+pub const SCORES: u64 = 53
+
+priv const STEP: u64 = 0x9E3779B97F4A7C15
+priv const LOW_62: u64 = 0x3FFFFFFFFFFFFFFF
+priv const FRACTION: u64 = 0xFFFFFFFFFFFFFF
+
+/// One random number is enough to swap the cards `first` down to `last`. `ways` is the number of
+/// outcomes, and draws below `limit` are thrown away so that all are equally likely.
+@derive(Copy)
+pub struct Swaps {
+    pub first: u64
+    pub last: u64
+    pub ways: u64
+    pub limit: u64
+}
+
+pub const SWAPS: [Swaps; 5] = [
+    swaps(51, 44, 24883132135936),
+    swaps(43, 35, 25717269876736),
+    swaps(34, 26, 8431379470336),
+    swaps(25, 16, 6806845543936),
+    swaps(15, 1, 20428453543936),
+]
+
+priv fn swaps(first: u64, last: u64, limit: u64) -> Swaps {
+    let ways: u64 = 1
+    for at in last..=first { ways *= at + 1 }
+    Swaps { first, last, ways, limit }
+}
+
+/// SplitMix64's mixer. `keep` masks the state to fewer bits.
+@inline(always)
+@overflow(wrap)
+priv fn mixed(s: u64, keep: u64) -> u64 {
+    let a = ((s ^ (s >> 30)) * 0xBF58476D1CE4E5B9) & keep
+    let b = ((a ^ (a >> 27)) * 0x94D049BB133111EB) & keep
+    b ^ (b >> 31)
+}
+
+/// The random state a table begins with.
+@overflow(wrap)
+pub fn start(seed: u64, table: u64) -> u64 {
+    let own = mixed(seed + (table / 1000 + 1) * STEP, std.u64.MAX) ^ (table % 1000 * 0xD6E8FEB86659FD93)
+    mixed(mixed(own + STEP, std.u64.MAX) + STEP, std.u64.MAX) & LOW_62
+}
+
+/// Moves `state` on to the next usable draw and returns it, as a 56-bit fraction.
+@inline(always)
+@overflow(wrap)
+pub fn draw(mut state: u64, ways: u64, limit: u64) -> u64 {
+    loop {
+        state = (state + STEP) & LOW_62
+        let random = mixed(state, LOW_62) & FRACTION
+        if (random * ways) & FRACTION >= limit { return random }
+    }
+}
+
+/// Splits off the place to swap with, `0..=at`, and leaves the rest of the fraction in `random`.
+@inline(always)
+@overflow(wrap)
+pub fn pick(mut random: u64, at: u64) -> u64 {
+    let both = random * (at + 1)
+    random = both & FRACTION
+    both >> 56
+}
+
+/// The ordered deck: 1 to 13, four times.
+pub fn ordered() -> [u8; 52] {
+    let deck: [u8; 52] = [0; 52]
+    for i in 0..52 { deck[i] = (i % 13 + 1).to_u8() }
+    deck
+}
+
+pub fn shuffle(mut state: u64, mut deck: [u8; 52]) {
+    for s in SWAPS {
+        let random = draw(mut state, s.ways, s.limit)
+        for down in 0..=s.first - s.last {
+            let at = s.first - down
+            let other = pick(mut random, at)
+            let card = deck[at]
+            deck[at] = deck[other]
+            deck[other] = card
+        }
+    }
+}
+
+/// The points of a deck, one card at a time. Count round the open places. A card that is equal
+/// to its place is a point: it closes the place, and the pile there goes under the hand.
+/// When all 13 are closed they open again.
+pub fn play(deck: [u8; 52]) -> u64 {
+    let hand: Vec<u8> = deck.to_vec()
+    let piles: [Vec<u8>; 13] = [[], [], [], [], [], [], [], [], [], [], [], [], []]
+    let closed: [bool; 13] = [false; 13]
+    let shut: u64 = 0
+    let points: u64 = 0
+    let next: u64 = 0
+    let place: u64 = 0
+    while next < hand.len() {
+        if !closed[place] {
+            let card = hand[next]
+            next += 1
+            if card.to_u64() == place + 1 {
+                points += 1
+                shut += 1
+                closed[place] = true
+                for c in piles[place] { hand.push(c) }
+                piles[place].clear()
+                if shut == 13 {
+                    shut = 0
+                    closed = [false; 13]
+                    place = 12
+                }
+            } else {
+                piles[place].push(card)
+            }
+        }
+        place = (place + 1) % 13
+    }
+    points
+}
+
+/// The best result so far. Of equal scores the lowest table wins, so the answer does not depend
+/// on who played what.
+@derive(Copy, Eq, Show)
+pub struct Best {
+    pub points: u64
+    pub table: u64
+}
+
+pub const NO_BEST: Best = Best { points: 0, table: std.u64.MAX }
+
+pub fn Best.better(a: Best, b: Best) -> Best {
+    if b.points > a.points || (b.points == a.points && b.table < a.table) { b } else { a }
+}
+
+/// How many decks got 0 points, 1 point and so on, and the best of them.
+@derive(Eq)
+pub struct Tally {
+    pub decks: [u64; 53]
+    pub best: Best
+}
+
+pub fn Tally.new() -> Tally { Tally { decks: [0; 53], best: NO_BEST } }
+
+pub fn Tally.add(mut t: Tally, other: Tally) {
+    for p in 0..SCORES { t.decks[p] += other.decks[p] }
+    t.best = t.best.better(other.best)
+}
+
+pub fn Tally.total(t: Tally) -> u64 {
+    let sum: u64 = 0
+    for n in t.decks { sum += n }
+    sum
+}
+
+pub struct Deck {
+    pub cards: [u8; 52]
+    pub number: u64
+    pub points: u64
+}
+
+/// The fast engines and the rules gave a table different points.
+@derive(Copy, Show)
+pub struct Disagree { pub table: u64, pub points: u64 }
+
+/// Plays a table again, by the plain rules, to find the first deck in it with those points.
+pub fn find(seed: u64, best: Best) -> Deck fails { Disagree } {
+    let state = start(seed, best.table)
+    let cards = ordered()
+    for k in 0..TABLE {
+        shuffle(mut state, mut cards)
+        if play(cards) == best.points {
+            return Deck { cards, number: best.table * TABLE + k + 1, points: best.points }
+        }
+    }
+    fail Disagree { table: best.table, points: best.points }
+}

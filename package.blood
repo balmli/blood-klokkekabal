@@ -1,0 +1,37 @@
+Package {
+    name: "blood_klokkekabal"
+    version: "0.1.0"
+    src: "src"
+    entry: "blood_klokkekabal.main"
+    ffi: Ffi {
+        symbols: [
+            "MTLCreateSystemDefaultDevice",
+            "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop",
+            "NSString",
+            "stringWithUTF8String:",
+            "UTF8String",
+            "localizedDescription",
+            "newLibraryWithSource:options:error:",
+            "newFunctionWithName:",
+            "newComputePipelineStateWithFunction:error:",
+            "newCommandQueue",
+            "newBufferWithLength:options:",
+            "contents",
+            "commandBuffer",
+            "retain",
+            "release",
+            "computeCommandEncoder",
+            "setComputePipelineState:",
+            "setBytes:length:atIndex:",
+            "setBuffer:offset:atIndex:",
+            "dispatchThreads:threadsPerThreadgroup:",
+            "endEncoding",
+            "commit",
+            "waitUntilCompleted",
+            "status",
+            "error",
+        ]
+        macos: Link { frameworks: ["Foundation", "Metal"] }
+    }
+}

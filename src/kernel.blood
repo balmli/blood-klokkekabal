@@ -1,0 +1,324 @@
+/// The game on the graphics chip, in Metal's own language. Metal compiles it when the program
+/// starts. It is written out here in three parts, with numbers and a table from Blood in between.
+namespace blood_klokkekabal.kernel
+
+/// Decks for each lane that are shuffled before they are played.
+priv const WAITING: u64 = 200
+/// So many bunches of 32 lanes have memory of their own.
+priv const REGIONS: u64 = 4096
+/// Pieces of 16 bytes for a lane: two for a deck, and the rows.
+priv const WIDTH: u64 = 2 * WAITING + 24
+
+/// The memory the kernel works in, in bytes.
+pub const ROOM: u64 = REGIONS * WIDTH * 32 * 16
+
+/// For 8 places, with a bit for each that is open: which cells move up by 4 places, then by 2,
+/// then by 1, to spread cards that lie close together out to the open places. The last number is
+/// 4 times how many are open.
+pub fn spread(open: u64) -> [u64; 4] {
+    let moves: [u64; 4] = [0; 4]
+    let card: u64 = 0
+    for place in 0..8u64 {
+        if (open >> place) & 1 == 1 {
+            let at = card
+            for step in 0..3u64 {
+                let far: u64 = 4 >> step
+                if (place - card) & far != 0 {
+                    moves[step] |= 15 << (4 * at)
+                    at += far
+                }
+            }
+            card += 1
+        }
+    }
+    moves[3] = 4 * card
+    moves
+}
+
+pub fn source() -> str {
+    let s = std.bytes.Bytes.with_capacity(32768)
+    s.push_str(INTRO)
+    s.push_str("constant int WAITING = $WAITING, REGIONS = $REGIONS, WIDTH = $WIDTH;\n\n")
+    s.push_str(SHUFFLE)
+    s.push_str("constant uint4 SPREAD[256] = {\n")
+    for open in 0..256u64 {
+        let m = spread(open)
+        s.push_str("{${m[0]}u, ${m[1]}u, ${m[2]}u, ${m[3]}u},\n")
+    }
+    s.push_str("};\n")
+    s.push_str(GAME)
+    s.to_str() ?? ""
+}
+
+priv const INTRO: str = r#"// Klokkekabal on the graphics chip, with a game loop that has almost no branches. The decks
+// are those of rules.blood. metal.blood starts it.
+//
+// The count goes round the open places and gives each of them a card. A row is one such round:
+//
+// - A row has a fixed cell of 4 bits for each of the 13 places: places 0 to 7 in one number,
+//   8 to 12 in another. The next cards of the hand lie close together, so they are first
+//   spread out to the open places. A cell is 0 where there is no card, and cards are 1 to 13.
+// - The hits are then the cells that are equal to 0x...87654321, as 13 bits.
+// - A pile is the same cell in every row. Four rows lie together, so one read gives four cards.
+// - A row may be laid again as often as we like. It gets the same cards, and those that have
+//   come to the hand since. So every step does everything, for all lanes, without asking first.
+//   What a lane has no use for is done with 0 cards.
+//
+// 32 threads run in step, as lanes. They take decks from one pile, so none waits for a long game.
+#include <metal_stdlib>
+using namespace metal;
+
+struct Work { ulong seed, first; };
+
+"#
+
+priv const SHUFFLE: str = r#"#define FOR(x, n) for (int x = 0; x < n; x++)
+#define UNROLLED(x, n) _Pragma("unroll") for (int x = 0; x < n; x++)
+
+// ---- random numbers: SplitMix64, with 62 bits
+
+constant ulong STEP = 0x9E3779B97F4A7C15ul, LOW_62 = 0x3FFFFFFFFFFFFFFFul, FRACTION = 0xFFFFFFFFFFFFFFul;
+
+static inline ulong mixed(ulong s, ulong keep) {
+    s = (s ^ s >> 30) * 0xBF58476D1CE4E5B9ul & keep;
+    s = (s ^ s >> 27) * 0x94D049BB133111EBul & keep;
+    return s ^ s >> 31;
+}
+static inline ulong start(ulong seed, ulong k) {
+    ulong own = mixed(seed + (k / 1000 + 1) * STEP, ~0ul) ^ (k % 1000) * 0xD6E8FEB86659FD93ul;
+    return mixed(mixed(own + STEP, ~0ul) + STEP, ~0ul) & LOW_62;
+}
+
+// ---- the shuffle
+
+// The deck lies in the memory of the bunch: card 0 of all lanes, then card 1 of all lanes.
+// Other layouts were clearly slower.
+#define CARD(k) deck[(k) * 32 + lane]
+
+// The next place to swap with: 0 to `at`.
+static inline uint draw(thread uint &low, thread uint &high, int at) {
+    ulong a = ulong(low) * uint(at + 1);
+    uint b = high * uint(at + 1) + uint(a >> 32);
+    low = uint(a);
+    high = b & 0xFFFFFF;
+    return b >> 24;
+}
+// The cards that have got their place, 8 to a number.
+static inline void keep(thread uint *cards, thread uint &some, int at, uint card) {
+    some = some << 4 | card;
+    if (at % 8 == 0) cards[at / 8] = some;
+}
+
+// Swaps cards `first` down to `last`, each with one that lies under it or with itself. One
+// random number is enough for all. Two swaps are done at once, so the second has to know when
+// the first one has moved its cards.
+template <int first, int last>
+static inline void swaps(thread ulong &state, threadgroup uchar *deck, uint lane, thread uint *cards, thread uint &some, ulong limit) {
+    constexpr int n = first - last + 1;
+    ulong random, ways = 1;
+    UNROLLED(i, n) ways *= ulong(first - i + 1);
+    do {
+        state = state + STEP & LOW_62;
+        random = mixed(state, LOW_62) & FRACTION;
+    } while ((random * ways & FRACTION) < limit);
+    uint low = uint(random), high = uint(random >> 32);
+    UNROLLED(i, n / 2) {
+        int at = first - 2 * i, bt = at - 1;
+        uint o = draw(low, high, at), p = draw(low, high, bt);
+        uint a = CARD(at), b = CARD(bt), x = CARD(o), y = CARD(p);
+        b = o == uint(bt) ? a : b;
+        y = p == o ? a : y;
+        CARD(o) = a;
+        CARD(p) = b;
+        CARD(at) = x;
+        CARD(bt) = y;
+        keep(cards, some, at, x);
+        keep(cards, some, bt, y);
+    }
+    if (n & 1) {
+        uint o = draw(low, high, last), a = CARD(last), x = CARD(o);
+        CARD(last) = x;
+        CARD(o) = a;
+        keep(cards, some, last, x);
+    }
+}
+
+// ---- rows
+
+// For 8 places, with a bit for each that is open: which cells move up by 4 places, then by 2,
+// then by 1, to spread cards that lie close together. The last is 4 x the number of open places.
+"#
+
+priv const GAME: str = r#"// `cells` must be empty from the fourth number of `s` and up.
+static inline uint spread(uint cells, uint4 s) {
+    cells += (cells & s.x) * 0xFFFFu;
+    cells += (cells & s.y) * 0xFFu;
+    cells += (cells & s.z) * 15u;
+    return cells;
+}
+// A bit for each of 8 cells where x is zero.
+static inline uint zeros(uint x) {
+    x = ~(((x & 0x77777777u) + 0x77777777u) | x) >> 3 & 0x11111111u;
+    x = (x | x >> 3) & 0x03030303u;
+    return x * 0x01041040u >> 24;
+}
+static inline uint matches(uint lo, uint hi) { return (zeros(lo ^ 0x87654321u) | zeros(hi ^ 0xFFFDCBA9u) << 8) & 0x1FFF; }
+
+// ---- the game
+
+// A table is a thousand decks, and a lane shuffles one table. metal.blood sees to it that there are
+// always 32 lanes. `counts` gets how many decks got 0 points, 1 point and so on. `best` gets the
+// most points, times 0x20000, plus 0x1FFFF minus the first table that has them.
+kernel void table(constant Work &work [[buffer(0)]], device atomic_uint *counts [[buffer(1)]], device atomic_uint &best [[buffer(2)]],
+                  device uint4 *room [[buffer(3)]], uint id [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    device uint4 *decks = room + id / 32 % REGIONS * (WIDTH * 32);
+    device uint4 *rows = decks + 2 * WAITING * 32 + lane;
+#define ROW(half, r) ((device uint *)(rows + (half * 11 + (uint(r) >> 2)) * 32))[(r) & 3]
+    // The memory of the bunch. The shuffle and the game share it. More of it is much slower.
+    threadgroup uint4 near[26 * 4];
+    threadgroup uchar *deck = (threadgroup uchar *)near;
+    threadgroup uint *hand = (threadgroup uint *)near + lane;    // 64 cards, and then round again
+#define HAND(i) hand[((i) & 7) * 32]
+    threadgroup atomic_uint got[64];
+    ulong state = start(work.seed, work.first + id);
+    UNROLLED(i, 2) atomic_store_explicit(&got[2 * lane + i], 0, memory_order_relaxed);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    uint most = 0;
+    const uint before_me = (1u << lane) - 1u, my_table = (0x1FFFFu - id) << 13;
+
+    #pragma clang loop unroll(disable)
+    FOR(part, 1000 / WAITING) {
+        // Every shuffle goes on with the deck before it.
+        if (part == 0) {
+            FOR(k, 52) CARD(k) = k % 13 + 1;
+        } else {
+            uint offset = 2 * ((WAITING - 1) * 32 + lane);
+            uint4 a = decks[offset], b = decks[offset + 1];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            FOR(k, 52) CARD(k) = (k < 32 ? a[k / 8] : b[k / 8 - 4]) >> k % 8 * 4 & 15;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(disable)
+        FOR(k, WAITING) {
+            uint cards[8], some = 0;
+            swaps<51, 44>(state, deck, lane, cards, some, 24883132135936ul);
+            swaps<43, 35>(state, deck, lane, cards, some, 25717269876736ul);
+            swaps<34, 26>(state, deck, lane, cards, some, 8431379470336ul);
+            swaps<25, 16>(state, deck, lane, cards, some, 6806845543936ul);
+            swaps<15, 1>(state, deck, lane, cards, some, 20428453543936ul);
+            cards[0] = some << 4 | CARD(0);
+            // Row 0 is always 13 cards, and there is no pile yet. So its hits are found here.
+            uint offset = 2 * (k * 32 + lane);
+            decks[offset] = uint4(cards[0], cards[1], cards[2], cards[3]);
+            decks[offset + 1] = uint4(cards[4], cards[5], cards[6], matches(cards[0], cards[1]) | my_table);
+        }
+        simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        // from, end and size count bits, 4 for each card.
+        ushort from = 0;            // where the row begins in the hand
+        ushort end = 0;             // of the hand
+        ushort size = 0;            // of the row, when it has all its cards
+        ushort open = 0;            // a bit for each place
+        ushort before = 0;          // the open places when the row began
+        ushort hits = 0;            // of the row, a bit for each place
+        ushort row = 0;             // the number of the row
+        ushort next = 0, high = 0;  // the pile that goes to the hand: from row `next` up to `high`
+        ushort place = 0;           // whose pile that is
+        ushort points = 0;
+        ushort taken = 0;           // from the pile of decks, by all lanes
+        uint last = 0;              // the last number of the hand, which is not full yet
+        uint tie = 0;               // the table of the deck, as `best` wants it. 0 if it is counted
+        bool playing = false;
+        bool full = false;          // the row has all its cards
+        const ushort all = WAITING * 32;
+
+        #pragma clang loop unroll(disable)
+        while (true) {
+            // Lanes that are done take the next decks, when there are 3 of them.
+            uint done = uint(simd_vote::vote_t(simd_ballot(!playing)));
+            if (popcount(done) >= (taken < all ? 3 : 1)) {
+                ushort mine = taken + ushort(popcount(done & before_me)), many = ushort(popcount(done));
+                if (!playing && tie) {
+                    atomic_fetch_add_explicit(&got[points], 1, memory_order_relaxed);
+                    most = max(most, uint(points) << 17 | tie);
+                    tie = 0;
+                }
+                if (taken == all && many == 32) break;
+                taken = min(ushort(taken + many), all);
+                if (!playing && mine < all) {
+                    playing = full = true;
+                    uint4 a = decks[2 * uint(mine)], b = decks[2 * uint(mine) + 1];
+                    HAND(0) = a.x; HAND(1) = a.y; HAND(2) = a.z; HAND(3) = a.w;
+                    HAND(4) = b.x; HAND(5) = b.y; HAND(6) = last = b.z;
+                    // Row 0 is done, but for its hits.
+                    ROW(0, 0) = a.x;
+                    ROW(1, 0) = a.y;
+                    ushort first_hits = ushort(b.w & 0x1FFF);
+                    tie = b.w >> 13;
+                    open = 0x1FFF ^ first_hits;
+                    points = popcount(first_hits);
+                    from = 0;
+                    size = 52;
+                    end = 208;
+                    row = next = high = hits = 0;
+                }
+            }
+            UNROLLED(twice, 2) {
+                // If the row is done, goes on with the next one.
+                bool fresh = playing && full && next >= high && !hits;
+                from = fresh ? from + size : from;
+                bool again = fresh && !open;
+                open = again ? 0x1FFF : open;
+                row = again ? 0 : row + ushort(fresh);
+                before = fresh ? open : before;
+
+                // Lays the row, or lays it again.
+                uint4 s0 = SPREAD[before & 255], s1 = SPREAD[before >> 8];
+                size = ushort(s0.w + s1.w);
+                ushort there = end - from, from2 = from + ushort(s0.w), i = from >> 5, j = from2 >> 5;
+                full = there >= size;
+                uint lo = uint(as_type<ulong>(uint2(HAND(i), HAND(i + 1))) >> (from & 31));
+                uint hi = uint(as_type<ulong>(uint2(HAND(j), HAND(j + 1))) >> (from2 & 31));
+                lo = spread(extract_bits(lo, 0, min(uint(there), s0.w)), s0);
+                hi = spread(extract_bits(hi, 0, uint(clamp(short(there - ushort(s0.w)), short(0), short(s1.w)))), s1);
+                ROW(0, row) = lo;
+                ROW(1, row) = hi;
+                hits = ushort(matches(lo, hi)) & open;
+
+                // Takes the first hit, if the pile before it has been moved.
+                ushort one = next >= high ? hits & -hits : 0;
+                hits ^= one;
+                open ^= one;
+                place = one ? ctz(one) : place;
+                points += ushort(one != 0);
+                next = one ? 0 : next;
+                high = one ? row : high;
+
+                // Moves up to eight cards of the pile to the end of the hand.
+                device uint4 *pile = rows + (uint(place >> 3) * 11 + uint(next >> 2)) * 32;
+                ushort cell = (place & 7) * 4, many = min(ushort(high - next), ushort(8));
+                uint4 w = (pile[0] >> cell & 15) | (pile[32] >> cell & 15) << 16;
+                uint cards = extract_bits(w.x | w.y << 4 | w.z << 8 | w.w << 12, 0, uint(many) * 4);
+                ulong put = ulong(cards) << (end & 31);
+                ushort number = end >> 5;
+                last |= uint(put);
+                HAND(number) = last;
+                end += many * 4;
+                last = (end >> 5) != number ? uint(put >> 32) : last;
+                HAND(end >> 5) = last;
+                next += many;
+
+                // Over when nothing is left to do, and no card has come since the row was laid.
+                playing = playing && (next < high || hits || there > size || ushort(end - from) != there);
+            }
+        }
+    }
+    uint most_of_all = simd_max(most);
+    if (lane == 0) atomic_fetch_max_explicit(&best, most_of_all, memory_order_relaxed);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    UNROLLED(i, 2) if (2 * lane + i < 53) {
+        atomic_fetch_add_explicit(&counts[2 * lane + i], atomic_load_explicit(&got[2 * lane + i], memory_order_relaxed), memory_order_relaxed);
+    }
+}
+"#

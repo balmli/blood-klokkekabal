@@ -1,0 +1,135 @@
+/// Plays klokkekabal on the graphics chip and all processor cores at the same time.
+///
+///     klokkekabal [seed] [million decks]
+///
+/// Without a number of decks it goes on until Ctrl-C, and shows the page again every second.
+namespace blood_klokkekabal
+
+priv const USAGE: str = "usage: klokkekabal [seed] [million decks]"
+
+/// One processor thread: plays until there are no tables left.
+priv fn work(
+    e: blood_klokkekabal.cpu.Engine,
+    seed: u64,
+    pool: std.sync.Mutex<blood_klokkekabal.pool.Pool>,
+    tally: std.sync.Mutex<blood_klokkekabal.rules.Tally>,
+) {
+    while !std.tasks.scope_cancelled() {
+        let .Some(span) = pool.with { mut p => p.for_processor() } else { return }
+        let mine = blood_klokkekabal.rules.Tally.new()
+        let done: u64 = 0
+        while done < span.many {
+            e.tables(seed, span.first + done, mut mine)
+            done += blood_klokkekabal.cpu.LANES
+        }
+        tally.with { mut t => t.add(mine) }
+    }
+}
+
+priv fn show(seed: u64, t: blood_klokkekabal.rules.Tally, ns: u64, rate: f64) -> str fails { blood_klokkekabal.rules.Disagree } {
+    blood_klokkekabal.page.page(seed, t, blood_klokkekabal.rules.find(seed, t.best)?, ns / 1_000_000_000, rate)
+}
+
+priv fn per_second(decks: u64, ns: u64) -> f64 { decks.to_f64() * 1e9 / std.num.max(ns, 1).to_f64() }
+
+/// Keeps the graphics chip busy until there are no tables left. When there is no end to them, it
+/// also shows the page.
+priv fn drive(
+    chip: blood_klokkekabal.metal.Chip,
+    seed: u64,
+    endless: bool,
+    began: u64,
+    pool: std.sync.Mutex<blood_klokkekabal.pool.Pool>,
+    tally: std.sync.Mutex<blood_klokkekabal.rules.Tally>,
+) needs { blood_klokkekabal.metal.Api, std.Unsafe, std.sys.Stdio }
+fails { blood_klokkekabal.metal.MetalError, blood_klokkekabal.rules.Disagree, std.sys.IoError } {
+    let jobs: Vec<Option<blood_klokkekabal.metal.Job>> = Vec.filled(blood_klokkekabal.metal.JOBS, .None)
+    let turn: u64 = 0
+    let idle: u64 = 0
+    let last = began
+    let before: u64 = 0
+    let lines: u64 = 0
+    // The slots take turns, so the job in the next slot is always the oldest.
+    while idle < blood_klokkekabal.metal.JOBS {
+        let slot = turn % blood_klokkekabal.metal.JOBS
+        turn += 1
+        if jobs[slot] is .Some(job) {
+            let got = job.finish()?
+            tally.with { mut t => t.add(got) }
+        }
+        jobs[slot] = .None
+        if pool.with({ mut p => p.for_chip() }) is .Some(span) {
+            jobs[slot] = .Some(chip.begin(slot, seed, span.first, span.many)?)
+        } else {
+            idle += 1
+        }
+
+        let now = std.perf.now_ns()
+        if endless && turn > blood_klokkekabal.metal.JOBS && (lines == 0 || now - last >= 1_000_000_000) {
+            let t = tally.with { mut t => t.clone() }
+            let text = show(seed, t, now - began, per_second(t.total() - before, now - last))?
+            if lines > 0 { std.sys.Stdio.write_out("\x1b[${lines}F")? }
+            std.sys.Stdio.write_out(text.replace("\n", "\x1b[K\n"))?
+            lines = text.lines().len()
+            before = t.total()
+            last = now
+        }
+    }
+}
+
+priv fn play(seed: u64, tables: Option<u64>)
+needs { blood_klokkekabal.metal.Api, std.Unsafe, std.sys.Stdio, std.tasks.Tasks }
+fails { blood_klokkekabal.metal.MetalError, blood_klokkekabal.rules.Disagree, std.sys.IoError } {
+    let chip = blood_klokkekabal.metal.Chip.open()?
+    let e = blood_klokkekabal.cpu.Engine.new()
+    let pool = std.sync.Mutex.new(blood_klokkekabal.pool.Pool.new(tables))
+    defer { let _ = std.sync.Mutex.into_inner(move pool) }
+    let tally = std.sync.Mutex.new(blood_klokkekabal.rules.Tally.new())
+    defer { let _ = std.sync.Mutex.into_inner(move tally) }
+    // One thread looks after the chip, and the others play.
+    let workers = [w for w in 1..std.num.max(std.tasks.Tasks.width(), 2)]
+
+    let began = std.perf.now_ns()
+    let _ = all {
+        drive(chip, seed, tables.is_none(), began, pool, tally)?,
+        std.tasks.par_for(workers) { _ => work(e, seed, pool, tally) },
+    }
+    let ns = std.perf.now_ns() - began
+    let t = tally.with { mut t => t.clone() }
+    std.sys.Stdio.write_out(show(seed, t, ns, per_second(t.total(), ns))?)?
+}
+
+/// The seed and the number of tables.
+priv fn arguments(args: Vec<str>) -> (u64, Option<u64>) fails { std.Malformed, std.Overflow } {
+    if args.len() > 2 { fail std.Malformed { at: 2 } }
+    let seed: u64 = if args.len() > 0 { std.num.parse_u64(args[0])? } else { 1 }
+    if args.len() < 2 { return (seed, .None) }
+    let millions = std.num.parse_u64(args[1])?
+    if millions == 0 { fail std.Malformed { at: 0 } }
+    (seed, .Some(millions.checked_mul(1000)?))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, blood_klokkekabal.metal.Api } {
+        let (seed, tables) = arguments(std.os.args()) catch {
+            _ => {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+        }
+        try {
+            play(seed, tables)?
+            0
+        } catch {
+            blood_klokkekabal.metal.MetalError { message } => {
+                std.sys.Stdio.eprintln("Metal: $message")
+                1
+            }
+            blood_klokkekabal.rules.Disagree { table, points } => {
+                std.sys.Stdio.eprintln("no deck in table $table gets $points points by the rules")
+                1
+            }
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

@@ -1,0 +1,50 @@
+/// Shares the tables between the graphics chip and the processor. The chip takes big batches
+/// from the front and the processor small ones from the back, so they meet in the middle and
+/// finish together.
+namespace blood_klokkekabal.pool
+
+/// The most tables the chip gets at a time.
+priv const BATCH: u64 = 96 * 1024
+/// Below this the chip is no longer worth starting.
+priv const SMALL: u64 = 8192
+/// Tables a processor thread gets at a time.
+priv const CHUNK: u64 = 32
+
+/// Tables that nobody has taken: `low..high`.
+@derive(Copy)
+pub struct Pool {
+    priv low: u64
+    priv high: u64
+    priv endless: bool
+}
+
+@derive(Copy, Eq)
+pub struct Span { pub first: u64, pub many: u64 }
+
+/// `tables` is a multiple of 8, as the processor plays 8 at a time. `.None` goes on for ever.
+pub fn Pool.new(tables: Option<u64>) -> Pool requires (tables ?? 0) % blood_klokkekabal.cpu.LANES == 0 {
+    Pool { low: 0, high: tables ?? std.u64.MAX, endless: tables.is_none() }
+}
+
+priv fn Pool.front(mut p: Pool, many: u64) -> Option<Span> {
+    let span = Span { first: p.low, many }
+    p.low += many
+    .Some(span)
+}
+
+pub fn Pool.for_chip(mut p: Pool) -> Option<Span> {
+    let left = p.high - p.low
+    if left < blood_klokkekabal.metal.GROUP * 8 { return .None }
+    // Smaller and smaller batches near the end, so that nobody waits long for the last one.
+    let many = if left >= 2 * BATCH { BATCH } else { std.num.max(left / 2, std.num.min(left, SMALL)) }
+    p.front(many - many % blood_klokkekabal.metal.GROUP)
+}
+
+pub fn Pool.for_processor(mut p: Pool) -> Option<Span> {
+    // Without an end there is no back to take from.
+    if p.endless { return p.front(CHUNK) }
+    let many = std.num.min(p.high - p.low, CHUNK)
+    if many == 0 { return .None }
+    p.high -= many
+    .Some(Span { first: p.high, many })
+}

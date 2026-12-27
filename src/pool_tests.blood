@@ -1,0 +1,40 @@
+namespace blood_klokkekabal.pool_tests
+
+test "every table is played once" {
+    for tables in [8u64, 256, 1000, 20_000, 200_000, 1_000_000] {
+        let p = blood_klokkekabal.pool.Pool.new(.Some(tables))
+        let front: u64 = 0
+        let back = tables
+        loop {
+            let chip = p.for_chip()
+            if chip is .Some(s) {
+                assert s.first == front && s.many > 0 && s.many % blood_klokkekabal.metal.GROUP == 0
+                front += s.many
+            }
+            let processor = p.for_processor()
+            if processor is .Some(s) {
+                assert s.first + s.many == back && s.many > 0 && s.many % blood_klokkekabal.cpu.LANES == 0
+                back = s.first
+            }
+            if chip.is_none() && processor.is_none() { break }
+        }
+        assert front == back
+    }
+}
+
+test "without an end the tables come one after the other" {
+    let p = blood_klokkekabal.pool.Pool.new(.None)
+    let next: u64 = 0
+    for turn in 0..100u64 {
+        let .Some(s) = (if turn % 3 == 0 { p.for_chip() } else { p.for_processor() }) else { break }
+        assert s.first == next
+        next += s.many
+    }
+    assert next > 0
+}
+
+test "numbers are written three digits at a time" {
+    assert blood_klokkekabal.page.spaced(0) == "0"
+    assert blood_klokkekabal.page.spaced(1000) == "1 000"
+    assert blood_klokkekabal.page.spaced(52932947) == "52 932 947"
+}

@@ -1,0 +1,26 @@
+namespace blood_klokkekabal.cpu_tests
+
+priv fn by_the_rules(seed: u64, first: u64, many: u64) -> blood_klokkekabal.rules.Tally {
+    let t = blood_klokkekabal.rules.Tally.new()
+    for table in first..first + many {
+        let state = blood_klokkekabal.rules.start(seed, table)
+        let deck = blood_klokkekabal.rules.ordered()
+        for _ in 0..blood_klokkekabal.rules.TABLE {
+            blood_klokkekabal.rules.shuffle(mut state, mut deck)
+            let points = blood_klokkekabal.rules.play(deck)
+            t.decks[points] += 1
+            t.best = t.best.better(blood_klokkekabal.rules.Best { points, table })
+        }
+    }
+    t
+}
+
+test "the processor counts the same as the rules" {
+    let e = blood_klokkekabal.cpu.Engine.new()
+    for seed in [1u64, 42, std.u64.MAX] {
+        // Table 1000 begins a new row of random numbers.
+        let t = blood_klokkekabal.rules.Tally.new()
+        e.tables(seed, 996, mut t)
+        assert t == by_the_rules(seed, 996, 8)
+    }
+}

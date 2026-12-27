@@ -1,0 +1,156 @@
+/// Runs the kernel on the graphics chip, by way of Metal's Objective-C interface.
+namespace blood_klokkekabal.metal
+
+/// An Objective-C object. Those that `Chip` holds live as long as the program.
+@derive(Copy)
+@repr(transparent)
+pub struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Size { w: u64, h: u64, d: u64 }
+
+pub shareable extern service Api {
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+
+    @objc_class("NSString") fn ns_string() -> Obj
+    @objc("stringWithUTF8String:") fn string(class: Obj, text: std.ffi.CStr) -> Option<Obj>
+    @objc("UTF8String") fn utf8(string: Obj) -> std.ffi.CStr
+    @objc("localizedDescription") fn description(error: Obj) -> Obj
+
+    @objc("newLibraryWithSource:options:error:") fn library(chip: Obj, source: Obj, options: Option<Obj>, @ptr mut error: [u64]) -> Option<Obj>
+    @objc("newFunctionWithName:") fn function(library: Obj, name: Obj) -> Option<Obj>
+    @objc("newComputePipelineStateWithFunction:error:") fn pipeline(chip: Obj, function: Obj, @ptr mut error: [u64]) -> Option<Obj>
+    @objc("newCommandQueue") fn queue(chip: Obj) -> Option<Obj>
+    @objc("newBufferWithLength:options:") fn buffer(chip: Obj, length: u64, options: u64) -> Option<Obj>
+    @objc("contents") fn contents(buffer: Obj) -> std.ffi.MutPtr<u32>
+
+    @objc("commandBuffer") fn commands(queue: Obj) -> Option<Obj>
+    @objc("retain") fn retain(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+    @objc("computeCommandEncoder") fn encoder(commands: Obj) -> Option<Obj>
+    @objc("setComputePipelineState:") fn set_pipeline(encoder: Obj, pipeline: Obj)
+    @objc("setBytes:length:atIndex:") fn set_bytes(encoder: Obj, @ptr bytes: [u64], length: u64, index: u64)
+    @objc("setBuffer:offset:atIndex:") fn set_buffer(encoder: Obj, buffer: Obj, offset: u64, index: u64)
+    @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(encoder: Obj, move threads: Size, move group: Size)
+    @objc("endEncoding") fn end(encoder: Obj)
+    @objc("commit") fn commit(commands: Obj)
+    @objc("waitUntilCompleted") fn wait(commands: Obj)
+    @objc("status") fn status(commands: Obj) -> u64
+    @objc("error") fn error(commands: Obj) -> Option<Obj>
+}
+
+pub struct MetalError { pub message: str }
+
+priv const SHARED: u64 = 0
+priv const PRIVATE: u64 = 32
+priv const COMPLETED: u64 = 4
+
+/// The counts, and then the best deck.
+priv const ANSWERS: u64 = blood_klokkekabal.rules.SCORES + 1
+
+/// Tables that have been given to the chip. `finish` waits for them.
+@derive(Copy)
+pub struct Job {
+    priv commands: Obj
+    priv answers: Obj
+    priv first: u64
+}
+
+/// So many jobs may be under way at the same time.
+pub const JOBS: u64 = 3
+/// A job is a multiple of this, or its last lanes would have no answers.
+pub const GROUP: u64 = 32
+
+pub struct Chip {
+    priv queue: Obj
+    priv pipeline: Obj
+    priv room: Obj
+    priv answers: Vec<Obj>
+}
+
+priv fn text(o: Option<Obj>) -> str needs { Api } {
+    let .Some(error) = o else { return "Metal gave no reason" }
+    Api.utf8(Api.description(error)).to_str() ?? "Metal gave an unreadable reason"
+}
+
+priv fn some(o: Option<Obj>, what: str) -> Obj fails { MetalError } {
+    let .Some(found) = o else { fail MetalError { message: "no $what" } }
+    found
+}
+
+/// `error` is what Metal left in an `NSError **`.
+priv fn made(o: Option<Obj>, error: u64) -> Obj needs { Api } fails { MetalError } {
+    if o is .Some(found) { return found }
+    fail MetalError { message: text(if error == 0 { .None } else { .Some(Obj { raw: error }) }) }
+}
+
+priv fn ns_string(s: str) -> Obj needs { Api } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail MetalError { message: "a text with a zero in it" } }
+        some(Api.string(Api.ns_string(), c), "string")?
+    }
+}
+
+pub fn Chip.open() -> Chip needs { Api } fails { MetalError } {
+    let pool = Api.pool_push()
+    defer Api.pool_pop(pool)
+    let chip = some(Api.device(), "graphics chip")?
+    let error: [u64; 1] = [0]
+    let source = ns_string(blood_klokkekabal.kernel.source())?
+    let made_library = Api.library(chip, source, .None, mut error)
+    let library = made(made_library, error[0])?
+    let function = some(Api.function(library, ns_string("table")?), "kernel")?
+    let made_pipeline = Api.pipeline(chip, function, mut error)
+    let pipeline = made(made_pipeline, error[0])?
+    let answers: Vec<Obj> = []
+    for _ in 0..JOBS { answers.push(some(Api.buffer(chip, ANSWERS * 4, SHARED), "memory")?) }
+    Chip {
+        queue: some(Api.queue(chip), "queue")?
+        pipeline
+        room: some(Api.buffer(chip, blood_klokkekabal.kernel.ROOM, PRIVATE), "memory")?
+        answers
+    }
+}
+
+/// Gives the tables `first..first + many` to the chip. `slot` is below `JOBS`, and must not be
+/// that of a job which is not finished.
+pub fn Chip.begin(c: Chip, slot: u64, seed: u64, first: u64, many: u64) -> Job needs { Api, std.Unsafe } fails { MetalError }
+requires many % GROUP == 0 {
+    let pool = Api.pool_push()
+    defer Api.pool_pop(pool)
+    let answers = c.answers[slot]
+    let memory = Api.contents(answers)
+    for i in 0..ANSWERS { memory.write_at(i, 0) }
+
+    let commands = some(Api.commands(c.queue), "command buffer")?
+    let list = some(Api.encoder(commands), "command encoder")?
+    let work: [u64; 2] = [seed, first]
+    Api.set_pipeline(list, c.pipeline)
+    Api.set_bytes(list, work, 16, 0)
+    Api.set_buffer(list, answers, 0, 1)
+    Api.set_buffer(list, answers, blood_klokkekabal.rules.SCORES * 4, 2)
+    Api.set_buffer(list, c.room, 0, 3)
+    Api.dispatch(list, Size { w: many, h: 1, d: 1 }, Size { w: GROUP, h: 1, d: 1 })
+    Api.end(list)
+    Api.commit(commands)
+    Job { commands: Api.retain(commands), answers, first }
+}
+
+/// Waits for a job and returns what it counted.
+pub fn Job.finish(job: Job) -> blood_klokkekabal.rules.Tally needs { Api, std.Unsafe } fails { MetalError } {
+    let pool = Api.pool_push()
+    defer Api.pool_pop(pool)
+    defer Api.release(job.commands)
+    Api.wait(job.commands)
+    if Api.status(job.commands) != COMPLETED { fail MetalError { message: text(Api.error(job.commands)) } }
+    let memory = Api.contents(job.answers)
+    let t = blood_klokkekabal.rules.Tally.new()
+    for p in 0..blood_klokkekabal.rules.SCORES { t.decks[p] = memory.read_at(p).to_u64() }
+    // The points, and then 17 bits that are higher the lower the table is.
+    let best = memory.read_at(blood_klokkekabal.rules.SCORES).to_u64()
+    t.best = blood_klokkekabal.rules.Best { points: best >> 17, table: job.first + 0x1FFFF - (best & 0x1FFFF) }
+    t
+}

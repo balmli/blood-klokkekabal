@@ -1,0 +1,10 @@
+.blood/
+/sources
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/blood_klokkekabal

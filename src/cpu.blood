@@ -1,0 +1,159 @@
+/// The game on the processor. A card is a byte, 1 to 13.
+///
+/// - A shuffle is a long chain where every swap waits for the one before it, so eight decks are
+///   shuffled at the same time.
+/// - A game is played a row at a time. One table lookup spreads the next cards of the hand out
+///   to the open places, and one comparison finds all the hits.
+namespace blood_klokkekabal.cpu
+
+/// Decks shuffled at the same time.
+pub const LANES: u64 = 8
+
+priv const SETS: u64 = 8192
+
+/// For each set of open places: which card of the hand each place gets. 255 is no card.
+pub struct Engine {
+    priv spread: Vec<u8>
+    priv size: Vec<u8>
+}
+
+pub fn Engine.new() -> Engine {
+    let spread = Vec.filled<u8>(SETS * 16, 255)
+    let size = Vec.with_capacity<u8>(SETS)
+    for open in 0..SETS {
+        let n: u8 = 0
+        for place in 0..13u64 {
+            if (open >> place) & 1 == 1 {
+                spread[open * 16 + place] = n
+                n += 1
+            }
+        }
+        size.push(n)
+    }
+    Engine { spread, size }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn swaps(mut states: [u64; 8], mut decks: [u8; 512], s: blood_klokkekabal.rules.Swaps) {
+    let random: [u64; 8] = [0; 8]
+    for k in 0..LANES {
+        random[k] = blood_klokkekabal.rules.draw(mut states[k], s.ways, s.limit)
+    }
+    let at = s.first
+    while at >= s.last {
+        for k in 0..LANES {
+            let other = blood_klokkekabal.rules.pick(mut random[k], at) & 63
+            let one = decks[k * 64 + at]
+            let two = decks[k * 64 + other]
+            decks[k * 64 + at] = two
+            decks[k * 64 + other] = one
+        }
+        at -= 1
+    }
+}
+
+@inline(never)
+priv fn shuffle(mut states: [u64; 8], mut decks: [u8; 512]) {
+    swaps(mut states, mut decks, blood_klokkekabal.rules.SWAPS[0])
+    swaps(mut states, mut decks, blood_klokkekabal.rules.SWAPS[1])
+    swaps(mut states, mut decks, blood_klokkekabal.rules.SWAPS[2])
+    swaps(mut states, mut decks, blood_klokkekabal.rules.SWAPS[3])
+    swaps(mut states, mut decks, blood_klokkekabal.rules.SWAPS[4])
+}
+
+/// Memory for a game. It is used again without clearing: no game reads what it has not written.
+priv struct Desk {
+    hand: [u8; 1024]
+    rows: [u8; 1024]
+}
+
+/// The points of the deck in `decks[at..at + 52]`. A row has 16 bytes, one for each place, so a
+/// pile is every 16th byte.
+@inline(always)
+@overflow(wrap)
+priv fn play(e: Engine, mut desk: Desk, decks: [u8], at: u64) -> u64 {
+    let places = std.simd.u8x16.from_array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 99, 99, 99])
+    let numbers = std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let none = std.simd.u8x16.splat(0)
+    let deck = std.simd.u8x64.load(decks, at)
+    std.simd.u8x64.store(deck, mut desk.hand, 0)
+
+    let open: u64 = 0x1FFF
+    let from: u64 = 0
+    let end: u64 = 52
+    let points: u64 = 0
+    let row: u64 = 0
+    while from < end {
+        let size = e.size[open].to_u64()
+        let spread = std.simd.u8x16.load(e.spread, open * 16)
+        let left: u32 = 0x1FFF
+        loop {
+            // Once more if cards have come to a row that did not have all.
+            let seen = end - from
+            let next = std.simd.u8x16.load(desk.hand, from)
+            let real = std.simd.u8x16.select(numbers < std.simd.u8x16.splat(seen.to_u8()), next, none)
+            let cells = std.simd.u8x16.swizzle(real, spread)
+            std.simd.u8x16.store(cells, mut desk.rows, row * 16)
+            let hits = (cells == places).bitmask() & left
+            while hits != 0 {
+                let place = hits.trailing_zeros().to_u64()
+                left ^= hits & (0 - hits)
+                hits &= hits - 1
+                points += 1
+                open ^= 1 << place
+                // At least eight cards: a jump that is guessed wrong costs more than to copy them.
+                // What is too much lies after the end of the hand.
+                desk.hand[(end + 0) & 1023] = desk.rows[(0 + place) & 1023]
+                desk.hand[(end + 1) & 1023] = desk.rows[(16 + place) & 1023]
+                desk.hand[(end + 2) & 1023] = desk.rows[(32 + place) & 1023]
+                desk.hand[(end + 3) & 1023] = desk.rows[(48 + place) & 1023]
+                desk.hand[(end + 4) & 1023] = desk.rows[(64 + place) & 1023]
+                desk.hand[(end + 5) & 1023] = desk.rows[(80 + place) & 1023]
+                desk.hand[(end + 6) & 1023] = desk.rows[(96 + place) & 1023]
+                desk.hand[(end + 7) & 1023] = desk.rows[(112 + place) & 1023]
+                let r: u64 = 8
+                while r < row {
+                    desk.hand[(end + r) & 1023] = desk.rows[(r * 16 + 0 + place) & 1023]
+                    desk.hand[(end + r + 1) & 1023] = desk.rows[(r * 16 + 16 + place) & 1023]
+                    desk.hand[(end + r + 2) & 1023] = desk.rows[(r * 16 + 32 + place) & 1023]
+                    desk.hand[(end + r + 3) & 1023] = desk.rows[(r * 16 + 48 + place) & 1023]
+                    r += 4
+                }
+                end += row
+            }
+            if seen >= size || end - from <= seen { break }
+        }
+        from += size
+        row += 1
+        if open == 0 {
+            open = 0x1FFF
+            row = 0
+        }
+    }
+    points
+}
+
+/// Plays `LANES` whole tables, from `first` and up, and counts them in `tally`.
+pub fn Engine.tables(e: Engine, seed: u64, first: u64, mut tally: blood_klokkekabal.rules.Tally) {
+    let states: [u64; 8] = [0; 8]
+    let most: [u64; 8] = [0; 8]
+    let decks: [u8; 512] = [0; 512]
+    let desk = Desk { hand: [0; 1024], rows: [0; 1024] }
+    let ordered = blood_klokkekabal.rules.ordered()
+    for k in 0..LANES {
+        states[k] = blood_klokkekabal.rules.start(seed, first + k)
+        for i in 0..52 { decks[k * 64 + i] = ordered[i] }
+    }
+    for _ in 0..blood_klokkekabal.rules.TABLE {
+        shuffle(mut states, mut decks)
+        for k in 0..LANES {
+            let points = play(e, mut desk, decks, k * 64)
+            tally.decks[points] += 1
+            most[k] = std.num.max(most[k], points)
+        }
+    }
+    for k in 0..LANES {
+        tally.best = tally.best.better(blood_klokkekabal.rules.Best { points: most[k], table: first + k })
+    }
+}

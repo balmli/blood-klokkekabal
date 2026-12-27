@@ -1,0 +1,36 @@
+namespace blood_klokkekabal.metal_tests
+
+test "the table for spreading cards puts them in the open places" {
+    for open in 0..256u64 {
+        let m = blood_klokkekabal.kernel.spread(open)
+        // Cards 1, 2, 3 and so on, close together, moved the way the kernel does it.
+        let cells: u64 = 0
+        for card in 0..m[3] / 4 { cells |= (card + 1) << (4 * card) }
+        for step in 0..3u64 {
+            let moving = cells & m[step]
+            cells = (cells ^ moving) | (moving << (16u64 >> step))
+        }
+        let card: u64 = 0
+        for place in 0..8u64 {
+            if (open >> place) & 1 == 1 { card += 1 }
+            let want = if (open >> place) & 1 == 1 { card } else { 0 }
+            assert (cells >> (4 * place)) & 15 == want
+        }
+        assert m[3] == 4 * card
+    }
+}
+
+test "the graphics chip counts the same as the processor" {
+    provide { blood_klokkekabal.metal.Api, std.Unsafe } {
+        let chip = blood_klokkekabal.metal.Chip.open()?
+        let e = blood_klokkekabal.cpu.Engine.new()
+        for slot in 0..blood_klokkekabal.metal.JOBS {
+            let seed = slot + 1
+            let first = slot * 1_000_000
+            let job = chip.begin(slot, seed, first, 64)?
+            let t = blood_klokkekabal.rules.Tally.new()
+            for k in 0..8u64 { e.tables(seed, first + 8 * k, mut t) }
+            assert job.finish()? == t
+        }
+    }
+}
